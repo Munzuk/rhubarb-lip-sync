@@ -422,7 +422,6 @@ add_library(rhubarb-recognition
 	src/recognition/languageModels.h
 	src/recognition/PhoneticRecognizer.cpp
 	src/recognition/PhoneticRecognizer.h
-	src/recognition/pocketSphinxCache.cpp
 	src/recognition/pocketSphinxCache.h
 	src/recognition/PocketSphinxRecognizer.cpp
 	src/recognition/PocketSphinxRecognizer.h

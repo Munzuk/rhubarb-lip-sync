@@ -116,49 +116,54 @@ BoundedTimeline<Phone> recognizePhones(
 	configKeyStream << "decoder_" << (dialog ? "dialog_" + std::to_string(std::hash<string>{}(*dialog)) : "no_dialog");
 	string configKey = configKeyStream.str();
 
-	// Create a helper class to acquire decoders from the global cache
-	class DecoderAcquirer {
+	// Create a RAII wrapper for decoders that automatically returns them to the cache
+	class ScopedDecoder {
 	private:
-		string configKey_;
-		decoderFactory createDecoder_;
-		optional<string> dialog_;
+		lambda_unique_ptr<ps_decoder_t> decoder_;
 	public:
-		DecoderAcquirer(const string& key, decoderFactory factory, optional<string> dialog)
-			: configKey_(key), createDecoder_(factory), dialog_(dialog) {}
+		explicit ScopedDecoder(lambda_unique_ptr<ps_decoder_t> decoder) 
+			: decoder_(std::move(decoder)) {}
 		
-		lambda_unique_ptr<ps_decoder_t> acquire() {
-			return PocketSphinxDecoderCache::acquire(configKey_, [&] { return createDecoder_(dialog_); });
-		}
-		
-		void release(lambda_unique_ptr<ps_decoder_t> decoder) {
-			if (decoder) {
-				PocketSphinxDecoderCache::release(std::move(decoder));
+		~ScopedDecoder() {
+			if (decoder_) {
+				PocketSphinxDecoderCache::release(std::move(decoder_));
 			}
 		}
+		
+		// Prevent copying
+		ScopedDecoder(const ScopedDecoder&) = delete;
+		ScopedDecoder& operator=(const ScopedDecoder&) = delete;
+		
+		// Allow moving
+		ScopedDecoder(ScopedDecoder&& other) noexcept 
+			: decoder_(std::move(other.decoder_)) {}
+		
+		ps_decoder_t* get() const { return decoder_.get(); }
+		ps_decoder_t& operator*() const { return *decoder_; }
+		ps_decoder_t* operator->() const { return decoder_.get(); }
 	};
-	
-	DecoderAcquirer acquirer(configKey, createDecoder, dialog);
 
 	BoundedTimeline<Phone> phones(audioClip->getTruncatedRange());
 	std::mutex resultMutex;
 	const auto processUtterance = [&](Timed<void> timedUtterance, ProgressSink& utteranceProgressSink) {
-		// Detect phones for utterance
-		auto decoder = acquirer.acquire();
+		// Acquire decoder from cache (RAII ensures it's returned when scope exits)
+		ScopedDecoder decoder(
+			PocketSphinxDecoderCache::acquire(configKey, [&] { return createDecoder(dialog); })
+		);
+		
 		Timeline<Phone> utterancePhones = utteranceToPhones(
 			*audioClip,
 			timedUtterance.getTimeRange(),
 			*decoder,
 			utteranceProgressSink
 		);
-		
-		// Return decoder to cache
-		acquirer.release(std::move(decoder));
 
 		// Copy phones to result timeline
 		std::lock_guard<std::mutex> lock(resultMutex);
 		for (const auto& timedPhone : utterancePhones) {
 			phones.set(timedPhone);
 		}
+		// Decoder automatically returned to cache here
 	};
 
 	const auto getUtteranceProgressWeight = [](const Timed<void> timedUtterance) {

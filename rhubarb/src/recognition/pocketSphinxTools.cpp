@@ -1,4 +1,5 @@
 #include "pocketSphinxTools.h"
+#include "pocketSphinxCache.h"
 
 #include "tools/platformTools.h"
 #include <regex>
@@ -7,6 +8,7 @@
 #include "tools/parallel.h"
 #include "tools/ObjectPool.h"
 #include "time/timedLogging.h"
+#include <sstream>
 
 extern "C" {
 #include <sphinxbase/err.h>
@@ -109,15 +111,46 @@ BoundedTimeline<Phone> recognizePhones(
 
 	redirectPocketSphinxOutput();
 
-	// Prepare pool of decoders
-	ObjectPool<ps_decoder_t, lambda_unique_ptr<ps_decoder_t>> decoderPool(
-		[&] { return createDecoder(dialog); });
+	// Generate a configuration key for the decoder cache
+	std::ostringstream configKeyStream;
+	configKeyStream << "decoder_" << (dialog ? "dialog_" + std::to_string(std::hash<string>{}(*dialog)) : "no_dialog");
+	string configKey = configKeyStream.str();
+
+	// Create a RAII wrapper for decoders that automatically returns them to the cache
+	class ScopedDecoder {
+	private:
+		lambda_unique_ptr<ps_decoder_t> decoder_;
+	public:
+		explicit ScopedDecoder(lambda_unique_ptr<ps_decoder_t> decoder) 
+			: decoder_(std::move(decoder)) {}
+		
+		~ScopedDecoder() {
+			if (decoder_) {
+				PocketSphinxDecoderCache::release(std::move(decoder_));
+			}
+		}
+		
+		// Prevent copying
+		ScopedDecoder(const ScopedDecoder&) = delete;
+		ScopedDecoder& operator=(const ScopedDecoder&) = delete;
+		
+		// Allow moving
+		ScopedDecoder(ScopedDecoder&& other) noexcept 
+			: decoder_(std::move(other.decoder_)) {}
+		
+		ps_decoder_t* get() const { return decoder_.get(); }
+		ps_decoder_t& operator*() const { return *decoder_; }
+		ps_decoder_t* operator->() const { return decoder_.get(); }
+	};
 
 	BoundedTimeline<Phone> phones(audioClip->getTruncatedRange());
 	std::mutex resultMutex;
 	const auto processUtterance = [&](Timed<void> timedUtterance, ProgressSink& utteranceProgressSink) {
-		// Detect phones for utterance
-		const auto decoder = decoderPool.acquire();
+		// Acquire decoder from cache (RAII ensures it's returned when scope exits)
+		ScopedDecoder decoder(
+			PocketSphinxDecoderCache::acquire(configKey, [&] { return createDecoder(dialog); })
+		);
+		
 		Timeline<Phone> utterancePhones = utteranceToPhones(
 			*audioClip,
 			timedUtterance.getTimeRange(),
@@ -130,6 +163,7 @@ BoundedTimeline<Phone> recognizePhones(
 		for (const auto& timedPhone : utterancePhones) {
 			phones.set(timedPhone);
 		}
+		// Decoder automatically returned to cache here
 	};
 
 	const auto getUtteranceProgressWeight = [](const Timed<void> timedUtterance) {

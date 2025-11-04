@@ -1,4 +1,5 @@
 #include "pocketSphinxTools.h"
+#include "pocketSphinxCache.h"
 
 #include "tools/platformTools.h"
 #include <regex>
@@ -7,6 +8,7 @@
 #include "tools/parallel.h"
 #include "tools/ObjectPool.h"
 #include "time/timedLogging.h"
+#include <sstream>
 
 extern "C" {
 #include <sphinxbase/err.h>
@@ -109,21 +111,48 @@ BoundedTimeline<Phone> recognizePhones(
 
 	redirectPocketSphinxOutput();
 
-	// Prepare pool of decoders
-	ObjectPool<ps_decoder_t, lambda_unique_ptr<ps_decoder_t>> decoderPool(
-		[&] { return createDecoder(dialog); });
+	// Generate a configuration key for the decoder cache
+	std::ostringstream configKeyStream;
+	configKeyStream << "decoder_" << (dialog ? "dialog_" + std::to_string(std::hash<string>{}(*dialog)) : "no_dialog");
+	string configKey = configKeyStream.str();
+
+	// Create a helper class to acquire decoders from the global cache
+	class DecoderAcquirer {
+	private:
+		string configKey_;
+		decoderFactory createDecoder_;
+		optional<string> dialog_;
+	public:
+		DecoderAcquirer(const string& key, decoderFactory factory, optional<string> dialog)
+			: configKey_(key), createDecoder_(factory), dialog_(dialog) {}
+		
+		lambda_unique_ptr<ps_decoder_t> acquire() {
+			return PocketSphinxDecoderCache::acquire(configKey_, [&] { return createDecoder_(dialog_); });
+		}
+		
+		void release(lambda_unique_ptr<ps_decoder_t> decoder) {
+			if (decoder) {
+				PocketSphinxDecoderCache::release(std::move(decoder));
+			}
+		}
+	};
+	
+	DecoderAcquirer acquirer(configKey, createDecoder, dialog);
 
 	BoundedTimeline<Phone> phones(audioClip->getTruncatedRange());
 	std::mutex resultMutex;
 	const auto processUtterance = [&](Timed<void> timedUtterance, ProgressSink& utteranceProgressSink) {
 		// Detect phones for utterance
-		const auto decoder = decoderPool.acquire();
+		auto decoder = acquirer.acquire();
 		Timeline<Phone> utterancePhones = utteranceToPhones(
 			*audioClip,
 			timedUtterance.getTimeRange(),
 			*decoder,
 			utteranceProgressSink
 		);
+		
+		// Return decoder to cache
+		acquirer.release(std::move(decoder));
 
 		// Copy phones to result timeline
 		std::lock_guard<std::mutex> lock(resultMutex);
